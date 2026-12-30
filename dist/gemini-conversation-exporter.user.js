@@ -1,12 +1,11 @@
 // ==UserScript==
-// @name         Gemini Conversation Exporter
+// @name         Gemini Conversation Exporter (Local Permissive)
 // @namespace    local.gemini-web-exporter
-// @version      0.1.8
-// @description  Export the current Gemini conversation as validated Markdown using Gemini's own paginated history data.
-// @author       dikelps
+// @version      0.1.9
+// @description  Export the current Gemini conversation as Markdown using Gemini's own paginated history data (permissive mode: warns instead of aborting on missing/discontinuous turns).
+// @author       dikelps (local permissive patch)
 // @license      MIT
 // @homepageURL  https://github.com/dikelps/gemini-conversation-exporter
-// @supportURL   https://github.com/dikelps/gemini-conversation-exporter/issues
 // @match        https://gemini.google.com/*
 // @match        https://gemini.google.com/app
 // @match        https://gemini.google.com/app/*
@@ -107,7 +106,7 @@
           return JSON.parse(encodedPayload);
         } catch (error) {
           throw new Error(
-            `Gemini returned malformed JSON for history RPC ${rpcId}: ${error.message}`,
+            `Gemini returned malformed JSON for history RPC ${rpcId}:${error.message}`,
           );
         }
       }
@@ -138,12 +137,13 @@
 
     async function collectHistoryPages(
       fetchPage,
-      { maxPages = 200 } = {},
+      { maxPages = 500 } = {},
     ) {
       invariant(typeof fetchPage === "function", "fetchPage must be a function.");
 
       const pages = [];
       const seenCursors = new Set();
+      const paginationWarnings = [];
       let cursor = null;
 
       for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
@@ -166,25 +166,41 @@
             rawTurnsNewestFirst: pages.flatMap(
               (historyPage) => historyPage.rawTurns,
             ),
+            paginationWarnings,
           };
         }
 
-        invariant(
-          page.rawTurns.length > 0,
-          "Gemini returned a continuation cursor with no turns.",
-        );
-        invariant(
-          !seenCursors.has(page.cursor),
-          "Gemini repeated a history cursor; export stopped to avoid duplicate turns.",
-        );
+        if (page.rawTurns.length === 0) {
+          paginationWarnings.push(
+            `Page ${pageNumber + 1} returned a continuation cursor with no turns; stopped pagination.`,
+          );
+          break;
+        }
+
+        if (seenCursors.has(page.cursor)) {
+          paginationWarnings.push(
+            `Page ${pageNumber + 1} repeated an already-seen cursor; stopped pagination to avoid looping.`,
+          );
+          break;
+        }
 
         seenCursors.add(page.cursor);
         cursor = page.cursor;
+
+        if (pageNumber === maxPages - 1) {
+          paginationWarnings.push(
+            `Reached maxPages limit (${maxPages}); older turns may be omitted.`,
+          );
+        }
       }
 
-      throw new Error(
-        `Export exceeded ${maxPages} history pages. Stopped instead of producing a potentially incomplete file.`,
-      );
+      return {
+        pages,
+        rawTurnsNewestFirst: pages.flatMap(
+          (historyPage) => historyPage.rawTurns,
+        ),
+        paginationWarnings,
+      };
     }
 
     function timestampToIso(timestampTuple) {
@@ -203,31 +219,76 @@
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
     }
 
+    function joinStringParts(value) {
+      if (typeof value === "string") {
+        return value;
+      }
+      if (!Array.isArray(value)) {
+        return "";
+      }
+
+      return value
+        .filter((part) => typeof part === "string" && part.trim().length > 0)
+        .join("\n\n");
+    }
+
     function extractSelectedCandidate(rawTurn) {
       const candidates = rawTurn?.[3]?.[0];
       if (!Array.isArray(candidates)) {
         return null;
       }
 
+      const preferredCandidateId =
+        typeof rawTurn?.[3]?.[3] === "string" ? rawTurn[3][3] : null;
+
+      if (preferredCandidateId) {
+        const preferred = candidates.find(
+          (candidate) =>
+            Array.isArray(candidate) &&
+            candidate[0] === preferredCandidateId &&
+            joinStringParts(candidate?.[1]).length > 0,
+        );
+        if (preferred) {
+          return preferred;
+        }
+      }
+
       return (
         candidates.find(
           (candidate) =>
             Array.isArray(candidate) &&
-            typeof candidate?.[1]?.[0] === "string" &&
-            candidate[1][0].length > 0,
-        ) || null
+            joinStringParts(candidate?.[1]).length > 0,
+        ) ||
+        candidates.find((candidate) => Array.isArray(candidate)) ||
+        null
       );
     }
 
     function extractTurn(rawTurn, sourceIndex) {
-      invariant(
-        Array.isArray(rawTurn),
-        `Gemini turn ${sourceIndex + 1} was not an array.`,
-      );
+      if (!Array.isArray(rawTurn)) {
+        return {
+          conversationId: null,
+          responseId: null,
+          parentResponseId: null,
+          candidateId: null,
+          parentCandidateId: null,
+          userMarkdown: "",
+          assistantMarkdown: "",
+          timestamp: null,
+          sourceIndex,
+          malformed: true,
+          rawTurn,
+        };
+      }
 
-      const userMarkdown = rawTurn?.[2]?.[0]?.[0];
+      const firstUserPart = rawTurn?.[2]?.[0]?.[0];
+      const userMarkdown =
+        typeof firstUserPart === "string" && firstUserPart.trim().length > 0
+          ? firstUserPart
+          : joinStringParts(rawTurn?.[2]?.[0]);
+
       const candidate = extractSelectedCandidate(rawTurn);
-      const assistantMarkdown = candidate?.[1]?.[0];
+      const assistantMarkdown = candidate ? joinStringParts(candidate?.[1]) : "";
 
       return {
         conversationId:
@@ -244,12 +305,12 @@
             : rawTurn?.[3]?.[3] || null,
         parentCandidateId:
           typeof rawTurn?.[1]?.[2] === "string" ? rawTurn[1][2] : null,
-        userMarkdown:
-          typeof userMarkdown === "string" ? userMarkdown : "",
-        assistantMarkdown:
-          typeof assistantMarkdown === "string" ? assistantMarkdown : "",
+        userMarkdown,
+        assistantMarkdown,
         timestamp: timestampToIso(rawTurn?.[4]),
         sourceIndex,
+        malformed: false,
+        rawTurn,
       };
     }
 
@@ -266,53 +327,13 @@
         const turn = extractTurn(rawTurn, sourceIndex);
         const dedupeKey =
           turn.responseId ||
-          `${turn.timestamp || "unknown"}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`;
-
-        if (seenResponseIds.has(dedupeKey)) {
-          return;
-        }
-
-        seenResponseIds.add(dedupeKey);
-        uniqueNewestFirst.push(turn);
-      });
-
-      return uniqueNewestFirst.reverse();
-    }
-
-    function countOccurrences(text, expression) {
-      return (text.match(expression) || []).length;
-    }
-
-    function fnv1a(text) {
-      let hash = 0x811c9dc5;
-
-      for (let index = 0; index < text.length; index += 1) {
-        hash ^= text.charCodeAt(index);
-        hash = Math.imul(hash, 0x01000193);
-      }
-
-      return (hash >>> 0).toString(16).padStart(8, "0");
-    }
-
-    function validateConversation(turns) {
-      invariant(Array.isArray(turns), "Exported turns were missing.");
-      invariant(turns.length > 0, "Gemini returned no conversation turns.");
-
-      const missing = [];
-      const responseIds = new Set();
-      const duplicateResponseIds = [];
-      const bodyFingerprints = new Set();
-      const duplicateBodies = [];
-      const chainBreaks = [];
-      const timestampRegressions = [];
-      const markdownWarnings = [];
-
-      turns.forEach((turn, index) => {
-        if (!turn.userMarkdown.trim()) {
-          missing.push(`turn ${index + 1} user message`);
-        }
-        if (!turn.assistantMarkdown.trim()) {
-          missing.push(`turn ${index + 1} Gemini response`);
+          `${turn.timestamp || "unknown"}\u0000${turn.sourceIndex}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`;  if (seenResponseIds.has(dedupeKey)) { return; }  seenResponseIds.add(dedupeKey); uniqueNewestFirst.push(turn); });  return uniqueNewestFirst.reverse(); }  function countOccurrences(text, expression) { return (text.match(expression) \vert{}\vert{} []).length; }  function fnv1a(text) { let hash = 0x811c9dc5;  for (let index = 0; index < text.length; index += 1) { hash ^= text.charCodeAt(index); hash = Math.imul(hash, 0x01000193); }  return (hash >>> 0).toString(16).padStart(8, "0"); }  function validateConversation(turns, { paginationWarnings = [] } = {}) { invariant(Array.isArray(turns), "Exported turns were missing."); invariant(turns.length > 0, "Gemini returned no conversation turns.");  const missing = []; const responseIds = new Set(); const duplicateResponseIds = []; const bodyFingerprints = new Set(); const duplicateBodies = []; const chainBreaks = []; const timestampRegressions = []; const markdownWarnings = [];  turns.forEach((turn, index) => { const turnNumber = index + 1;  if (!turn.userMarkdown.trim()) { missing.push(`turn ${turnNumber} user message`);
+          console.warn(
+            `[Gemini Exporter] Missing user message on turn ${turnNumber}`, { responseId: turn.responseId, rawTurn: turn.rawTurn }, ); } if (!turn.assistantMarkdown.trim()) { missing.push(`turn ${turnNumber} Gemini response`);
+          console.warn(
+            `[Gemini Exporter] Missing Gemini response on turn ${turnNumber}`,
+            { responseId: turn.responseId, rawTurn: turn.rawTurn },
+          );
         }
 
         if (turn.responseId) {
@@ -326,7 +347,7 @@
           `${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
         );
         if (bodyFingerprints.has(bodyFingerprint)) {
-          duplicateBodies.push(index + 1);
+          duplicateBodies.push(turnNumber);
         }
         bodyFingerprints.add(bodyFingerprint);
 
@@ -338,7 +359,7 @@
             turn.parentResponseId !== previous.responseId
           ) {
             chainBreaks.push({
-              turn: index + 1,
+              turn: turnNumber,
               expectedParent: previous.responseId,
               actualParent: turn.parentResponseId,
             });
@@ -349,7 +370,7 @@
             previous.timestamp &&
             Date.parse(turn.timestamp) < Date.parse(previous.timestamp)
           ) {
-            timestampRegressions.push(index + 1);
+            timestampRegressions.push(turnNumber);
           }
         }
 
@@ -359,68 +380,33 @@
         ]) {
           if (countOccurrences(markdown, /```/g) % 2 !== 0) {
             markdownWarnings.push(
-              `turn ${index + 1} ${role} text has an unbalanced code fence`,
+              `turn ${turnNumber}${role} text has an unbalanced code fence`,
             );
           }
 
           if (countOccurrences(markdown, /\$\$/g) % 2 !== 0) {
             markdownWarnings.push(
-              `turn ${index + 1} ${role} text has an unbalanced display-math delimiter`,
+              `turn ${turnNumber}${role} text has an unbalanced display-math delimiter`,
             );
           }
         }
       });
 
-      invariant(
-        missing.length === 0,
-        `Export stopped because content was missing: ${missing.join(", ")}.`,
-      );
-      invariant(
-        duplicateResponseIds.length === 0,
-        "Export stopped because Gemini returned duplicate response IDs.",
-      );
       if (chainBreaks.length > 0) {
-        throw new Error(
-          `Export stopped because the active conversation branch was discontinuous at turn ${chainBreaks[0].turn}.`,
-        );
+        console.warn("[Gemini Exporter] Branch discontinuities detected", chainBreaks);
+      }
+      if (duplicateResponseIds.length > 0) {
+        console.warn("[Gemini Exporter] Duplicate response IDs detected", duplicateResponseIds);
+      }
+      if (paginationWarnings.length > 0) {
+        console.warn("[Gemini Exporter] Pagination warnings", paginationWarnings);
       }
 
       const fingerprint = fnv1a(
         turns
           .map(
             (turn) =>
-              `${turn.responseId || ""}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`,
-          )
-          .join("\u0001"),
-      );
-
-      return {
-        turnCount: turns.length,
-        duplicateBodies,
-        timestampRegressions,
-        markdownWarnings,
-        fingerprint,
-      };
-    }
-
-    function normalizeBlock(markdown) {
-      return String(markdown)
-        .replace(/\r\n?/g, "\n")
-        .replace(/^\n+|\n+$/g, "");
-    }
-
-    function escapeMarkdownLinkDestination(url) {
-      return String(url).replace(/[()\\]/g, "\\$&");
-    }
-
-    function turnPreview(markdown, maxLength = 72) {
-      const plainText = normalizeBlock(markdown)
-        .replace(/<!--[\s\S]*?-->/g, " ")
-        .replace(/```[^\n]*\n?/g, " ")
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-        .replace(/<[^>]+>/g, " ")
-        .replace(/[`*_~#$>|]/g, " ")
+              `${turn.responseId \vert{}\vert{} ""}\u0000${turn.userMarkdown}\u0000${turn.assistantMarkdown}`, ) .join("\u0001"), );  const structuralWarningCount = missing.length + duplicateResponseIds.length + chainBreaks.length + paginationWarnings.length;  return { turnCount: turns.length, missing, duplicateResponseIds, duplicateBodies, chainBreaks, timestampRegressions, markdownWarnings, paginationWarnings, structuralWarningCount, fingerprint, }; }  function normalizeBlock(markdown) { return String(markdown) .replace(/\r\n?/g, "\n") .replace(/^\n+\vert{}\n+$/g, ""); }  function escapeMarkdownLinkDestination(url) { return String(url).replace(/[()\\]/g, "\\$&"); }  function turnPreview(markdown, maxLength = 72) { const plainText = normalizeBlock(markdown) .replace(/<!--[\s\S]*?-->/g, " ") .replace(/```[^\n]*\n?/g, " ") .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1") .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1") .replace(/<[^>]+>/g, " ") .replace(/[`*_~#$>|]/g, " ")
         .replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, "")
         .replace(/\s+/g, " ")
         .replace(/\s+([,.;:!?])/g, "$1")
@@ -469,8 +455,30 @@
           `> Conversation: ${conversationId}`,
           `> Turns: ${turns.length}`,
           `> Validation fingerprint: \`${diagnostics.fingerprint}\``,
-          "",
         );
+
+        const warningSummary = [];
+        if (diagnostics.missing?.length) {
+          warningSummary.push(`missing content (${diagnostics.missing.join("; ")})`);
+        }
+        if (diagnostics.chainBreaks?.length) {
+          warningSummary.push(
+            `branch discontinuities at turns ${diagnostics.chainBreaks.map((b) => b.turn).join(", ")}`,
+          );
+        }
+        if (diagnostics.duplicateResponseIds?.length) {
+          warningSummary.push(
+            `${diagnostics.duplicateResponseIds.length} duplicate response ID(s)`,
+          );
+        }
+        if (diagnostics.paginationWarnings?.length) {
+          warningSummary.push(diagnostics.paginationWarnings.join("; "));
+        }
+        if (warningSummary.length > 0) {
+          lines.push(`> Warnings: ${warningSummary.join(" | ")}`);
+        }
+
+        lines.push("");
       }
 
       if (includeOutline) {
@@ -514,7 +522,12 @@
           lines.push("## User", "");
         }
 
-        lines.push(normalizeBlock(turn.userMarkdown), "");
+        const userBody = normalizeBlock(turn.userMarkdown);
+        lines.push(
+          userBody ||
+            `*[Gemini Exporter: empty or attachment-only user message on turn ${index + 1}]*`,
+          "",
+        );
 
         if (includeOutline) {
           lines.push("### Gemini", "");
@@ -522,7 +535,12 @@
           lines.push("## Gemini", "");
         }
 
-        lines.push(normalizeBlock(turn.assistantMarkdown), "");
+        const assistantBody = normalizeBlock(turn.assistantMarkdown);
+        lines.push(
+          assistantBody ||
+            `*[Gemini Exporter: empty or unrecognized Gemini response payload on turn ${index + 1} — rawTurn logged to console]*`,
+          "",
+        );
       });
 
       return `${lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim()}\n`;
@@ -706,496 +724,4 @@
       location.pathname,
       "/_/BardChatUi/data/batchexecute",
     );
-    const endpoint = new URL(endpointPath, location.origin);
-    endpoint.search = query.toString();
-
-    const requestOptions = cloneForPageRealm({
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "X-Same-Domain": "1",
-      },
-      body: body.toString(),
-    });
-    const response = await pageWindow.fetch(
-      endpoint.toString(),
-      requestOptions,
-    );
-    const text = await response.text();
-
-    if (!response.ok) {
-      throw new Error(
-        `Gemini history request failed with HTTP ${response.status}.`,
-      );
-    }
-
-    return text;
-  }
-
-  function downloadMarkdown(markdown, filename) {
-    const blob = new Blob([markdown], {
-      type: "text/markdown;charset=utf-8",
-    });
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-
-    link.href = objectUrl;
-    link.download = filename;
-    link.style.display = "none";
-    document.body.append(link);
-    link.click();
-    link.remove();
-
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
-  }
-
-  function createUi() {
-    const preferences = {
-      collapsed: readBooleanPreference(PREFERENCE_KEYS.collapsed, false),
-      includeMetadata: readBooleanPreference(
-        PREFERENCE_KEYS.includeMetadata,
-        true,
-      ),
-      includeOutline: readBooleanPreference(
-        PREFERENCE_KEYS.includeOutline,
-        true,
-      ),
-    };
-    const host = document.createElement("div");
-    host.id = ROOT_ID;
-    const shadow = host.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
-    style.textContent = `
-        :host {
-          all: initial;
-          position: fixed;
-          right: 22px;
-          bottom: 22px;
-          z-index: 2147483647;
-          font-family: "Google Sans", system-ui, -apple-system, sans-serif;
-        }
-
-        .stack {
-          display: flex;
-          flex-direction: column;
-          align-items: flex-end;
-          gap: 10px;
-        }
-
-        button,
-        input {
-          font: inherit;
-        }
-
-        button {
-          appearance: none;
-          border: 0;
-          cursor: pointer;
-        }
-
-        .control {
-          display: flex;
-          overflow: hidden;
-          border: 1px solid rgba(255, 255, 255, 0.22);
-          border-radius: 999px;
-          background: #1f1f1f;
-          color: #fff;
-          box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
-        }
-
-        .export-button,
-        .menu-button {
-          display: inline-flex;
-          min-height: 42px;
-          align-items: center;
-          justify-content: center;
-          background: transparent;
-          color: inherit;
-        }
-
-        .export-button {
-          gap: 8px;
-          min-width: 142px;
-          padding: 0 16px;
-          font-weight: 650;
-          white-space: nowrap;
-          transition: min-width 120ms ease, padding 120ms ease;
-        }
-
-        .download-icon {
-          font-size: 18px;
-          line-height: 1;
-        }
-
-        .menu-button {
-          width: 38px;
-          border-left: 1px solid rgba(255, 255, 255, 0.16);
-          font-size: 21px;
-          line-height: 1;
-        }
-
-        .control[data-collapsed="true"] .export-button {
-          min-width: 42px;
-          padding: 0 12px;
-        }
-
-        .control[data-collapsed="true"] .export-label {
-          display: none;
-        }
-
-        .export-button:hover,
-        .menu-button:hover {
-          background: #303030;
-        }
-
-        button:focus-visible {
-          outline: 3px solid #a8c7fa;
-          outline-offset: -3px;
-        }
-
-        button:disabled {
-          cursor: progress;
-          opacity: 0.72;
-        }
-
-        .panel {
-          box-sizing: border-box;
-          width: min(270px, calc(100vw - 32px));
-          border: 1px solid rgba(255, 255, 255, 0.18);
-          border-radius: 14px;
-          background: #1f1f1f;
-          color: #fff;
-          padding: 14px;
-          box-shadow: 0 6px 24px rgba(0, 0, 0, 0.34);
-        }
-
-        .panel[hidden] {
-          display: none;
-        }
-
-        .panel-heading {
-          margin: 0 0 10px;
-          font-size: 13px;
-          font-weight: 700;
-          letter-spacing: 0.01em;
-        }
-
-        .option {
-          display: grid;
-          grid-template-columns: 20px minmax(0, 1fr);
-          gap: 9px;
-          align-items: start;
-          border-radius: 9px;
-          cursor: pointer;
-          padding: 8px 6px;
-        }
-
-        .option:hover {
-          background: rgba(255, 255, 255, 0.07);
-        }
-
-        .option input {
-          width: 16px;
-          height: 16px;
-          margin: 1px 0 0;
-          accent-color: #a8c7fa;
-        }
-
-        .option-copy {
-          display: flex;
-          min-width: 0;
-          flex-direction: column;
-          gap: 3px;
-        }
-
-        .option-label {
-          font-size: 13px;
-          font-weight: 650;
-          line-height: 1.2;
-        }
-
-        .option-description {
-          color: #c7c7c7;
-          font-size: 11px;
-          font-weight: 450;
-          line-height: 1.35;
-        }
-
-        .compact-toggle {
-          width: 100%;
-          margin-top: 10px;
-          border-top: 1px solid rgba(255, 255, 255, 0.14);
-          background: transparent;
-          color: #a8c7fa;
-          padding: 12px 6px 3px;
-          text-align: left;
-          font-size: 12px;
-          font-weight: 650;
-        }
-
-        .compact-toggle:hover {
-          color: #d3e3fd;
-        }
-
-        .toast {
-          box-sizing: border-box;
-          display: none;
-          max-width: min(420px, calc(100vw - 44px));
-          border: 1px solid rgba(255, 255, 255, 0.18);
-          border-radius: 12px;
-          background: #1f1f1f;
-          color: #fff;
-          font: 500 13px/1.45 system-ui, -apple-system, sans-serif;
-          padding: 11px 13px;
-          box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
-        }
-
-        .toast[data-kind="error"] {
-          background: #8c1d18;
-        }
-
-        @media (max-width: 520px) {
-          :host {
-            right: 12px;
-            bottom: 12px;
-          }
-        }
-    `;
-
-    const stack = document.createElement("div");
-    stack.className = "stack";
-
-    const toast = document.createElement("div");
-    toast.className = "toast";
-    toast.setAttribute("role", "status");
-    toast.setAttribute("aria-live", "polite");
-
-    const panel = document.createElement("div");
-    panel.className = "panel";
-    panel.hidden = true;
-    panel.setAttribute("role", "dialog");
-    panel.setAttribute("aria-label", "Export options");
-
-    const panelHeading = document.createElement("p");
-    panelHeading.className = "panel-heading";
-    panelHeading.textContent = "Export options";
-
-    function createOption({
-      label,
-      description,
-      checked,
-      onChange,
-    }) {
-      const option = document.createElement("label");
-      option.className = "option";
-
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.checked = checked;
-      input.addEventListener("change", () => onChange(input.checked));
-
-      const copy = document.createElement("span");
-      copy.className = "option-copy";
-
-      const optionLabel = document.createElement("span");
-      optionLabel.className = "option-label";
-      optionLabel.textContent = label;
-
-      const optionDescription = document.createElement("span");
-      optionDescription.className = "option-description";
-      optionDescription.textContent = description;
-
-      copy.append(optionLabel, optionDescription);
-      option.append(input, copy);
-      return { option, input };
-    }
-
-    const outlineOption = createOption({
-      label: "Conversation outline",
-      description: "Linked turn list with short prompt previews",
-      checked: preferences.includeOutline,
-      onChange(value) {
-        preferences.includeOutline = value;
-        writeBooleanPreference(PREFERENCE_KEYS.includeOutline, value);
-      },
-    });
-    const metadataOption = createOption({
-      label: "Export metadata",
-      description: "Source, export details, validation and turn IDs",
-      checked: preferences.includeMetadata,
-      onChange(value) {
-        preferences.includeMetadata = value;
-        writeBooleanPreference(PREFERENCE_KEYS.includeMetadata, value);
-      },
-    });
-
-    const compactToggle = document.createElement("button");
-    compactToggle.type = "button";
-    compactToggle.className = "compact-toggle";
-
-    panel.append(
-      panelHeading,
-      outlineOption.option,
-      metadataOption.option,
-      compactToggle,
-    );
-
-    const control = document.createElement("div");
-    control.className = "control";
-
-    const exportButton = document.createElement("button");
-    exportButton.type = "button";
-    exportButton.className = "export-button";
-    exportButton.setAttribute("aria-label", "Export Markdown");
-
-    const downloadIcon = document.createElement("span");
-    downloadIcon.className = "download-icon";
-    downloadIcon.setAttribute("aria-hidden", "true");
-    downloadIcon.textContent = "↓";
-
-    const exportLabel = document.createElement("span");
-    exportLabel.className = "export-label";
-    exportLabel.textContent = "Export Markdown";
-
-    exportButton.append(downloadIcon, exportLabel);
-
-    const menuButton = document.createElement("button");
-    menuButton.type = "button";
-    menuButton.className = "menu-button";
-    menuButton.textContent = "⋮";
-    menuButton.setAttribute("aria-label", "Export options");
-    menuButton.setAttribute("aria-haspopup", "dialog");
-    menuButton.setAttribute("aria-expanded", "false");
-
-    control.append(exportButton, menuButton);
-    stack.append(toast, panel, control);
-    shadow.append(style, stack);
-    let toastTimer = null;
-
-    function showToast(message, kind = "success", duration = 8_000) {
-      clearTimeout(toastTimer);
-      toast.textContent = message;
-      toast.dataset.kind = kind;
-      toast.style.display = "block";
-      toastTimer = setTimeout(() => {
-        toast.style.display = "none";
-      }, duration);
-    }
-
-    function setPanelOpen(open) {
-      panel.hidden = !open;
-      menuButton.setAttribute("aria-expanded", String(open));
-    }
-
-    function setCollapsed(collapsed, persist = true) {
-      preferences.collapsed = collapsed;
-      control.dataset.collapsed = String(collapsed);
-      exportButton.title = collapsed ? "Export Markdown" : "";
-      compactToggle.textContent = collapsed
-        ? "Use expanded control"
-        : "Use compact control";
-
-      if (persist) {
-        writeBooleanPreference(PREFERENCE_KEYS.collapsed, collapsed);
-      }
-    }
-
-    async function exportCurrentConversation() {
-      const conversationId = Core.conversationIdFromPath(location.pathname);
-      if (!conversationId) {
-        showToast("Open a Gemini conversation before exporting.", "error");
-        return;
-      }
-
-      setPanelOpen(false);
-      exportButton.disabled = true;
-      exportButton.setAttribute("aria-label", "Exporting");
-      downloadIcon.textContent = "…";
-      exportLabel.textContent = "Exporting…";
-
-      try {
-        const history = await Core.collectHistoryPages((cursor) =>
-          fetchHistoryPage(conversationId, cursor),
-        );
-        const turns = Core.historyToChronologicalTurns(
-          history.rawTurnsNewestFirst,
-        );
-        const diagnostics = Core.validateConversation(turns);
-        const title = Core.cleanDocumentTitle(document.title);
-        const exportedAt = new Date().toISOString();
-        const markdown = Core.renderMarkdown({
-          title,
-          sourceUrl: location.href,
-          conversationId,
-          exportedAt,
-          turns,
-          diagnostics,
-          includeMetadata: preferences.includeMetadata,
-          includeOutline: preferences.includeOutline,
-        });
-        const filename = Core.safeFilename(title);
-
-        downloadMarkdown(markdown, filename);
-        console.info("[Gemini Exporter] Export complete", {
-          filename,
-          pages: history.pages.length,
-          ...diagnostics,
-        });
-        showToast(
-          `Exported ${turns.length} turns from ${history.pages.length} page${
-            history.pages.length === 1 ? "" : "s"
-          }. Validation: ${diagnostics.fingerprint}.`,
-        );
-      } catch (error) {
-        console.error("[Gemini Exporter] Export failed", error);
-        showToast(
-          `Export stopped: ${error instanceof Error ? error.message : String(error)}`,
-          "error",
-          15_000,
-        );
-      } finally {
-        exportButton.disabled = false;
-        exportButton.setAttribute("aria-label", "Export Markdown");
-        downloadIcon.textContent = "↓";
-        exportLabel.textContent = "Export Markdown";
-      }
-    }
-
-    exportButton.addEventListener("click", exportCurrentConversation);
-    menuButton.addEventListener("click", () => {
-      setPanelOpen(panel.hidden);
-    });
-    compactToggle.addEventListener("click", () => {
-      setCollapsed(!preferences.collapsed);
-      setPanelOpen(false);
-    });
-    document.addEventListener(
-      "pointerdown",
-      (event) => {
-        if (!event.composedPath().includes(host)) {
-          setPanelOpen(false);
-        }
-      },
-      true,
-    );
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        setPanelOpen(false);
-      }
-    });
-
-    setCollapsed(preferences.collapsed, false);
-    return { host, exportButton };
-  }
-
-  const ui = createUi();
-  document.documentElement.append(ui.host);
-
-  function syncRoute() {
-    ui.host.style.display = isConversationPage() ? "block" : "none";
-  }
-
-  syncRoute();
-  setInterval(syncRoute, 1_000);
-})();
+    const endpoint = new URL(endpointPath, location.
